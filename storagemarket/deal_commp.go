@@ -20,10 +20,82 @@ import (
 
 var ErrCommpMismatch = fmt.Errorf("commp mismatch")
 
+// validatePieceData checks that the deal's data file can actually be consumed
+// by addPiece. It must be called before the deal is published: once published
+// the provider's collateral is locked on chain, so any failure that happens
+// afterwards and is classified as fatal also prevents the deal from ever being
+// activated, and the collateral is slashed when the deal misses its activation
+// deadline.
+//
+// The actual checks live in checkPieceData, which openReader (see
+// deal_execution.go) also calls, so there is a single source of truth and a
+// file accepted here is guaranteed to pass openReader. In particular, note that
+// carv2.ReadVersion only reads the CAR pragma, while the sealer path uses the
+// strict carv2.OpenReader which also validates the 40-byte CARv2 header.
+func validatePieceData(filePath string, pieceSize abi.PaddedPieceSize) error {
+	_, err := checkPieceData(filePath, pieceSize)
+	return err
+}
+
+// checkPieceData validates that the file can be consumed as a piece of the
+// given size and returns its FileInfo so callers that go on to open the file
+// do not need to repeat the checks.
+func checkPieceData(filePath string, pieceSize abi.PaddedPieceSize) (os.FileInfo, error) {
+	st, err := os.Stat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat %s: %w", filePath, err)
+	}
+	if st.Size() == 0 {
+		return nil, fmt.Errorf("empty file")
+	}
+
+	// openReader inflates the file up to pieceSize.Unpadded() and errors out if
+	// the file is larger than that.
+	if uint64(st.Size()) > uint64(pieceSize.Unpadded()) {
+		return nil, fmt.Errorf("file size %d exceeds unpadded piece size %d", st.Size(), pieceSize.Unpadded())
+	}
+
+	// Strict CAR validation: unlike carv2.ReadVersion, OpenReader also reads
+	// and validates the full 40-byte CARv2 header.
+	r, err := carv2.OpenReader(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("invalid CAR file: %w", err)
+	}
+	if err := r.Close(); err != nil {
+		return nil, fmt.Errorf("closing CAR reader: %w", err)
+	}
+	return st, nil
+}
+
+// validatePieceDataForDeal wraps validatePieceData, mapping a validation
+// failure to a dealMakingError.
+func (p *Provider) validatePieceDataForDeal(deal *types.ProviderDealState) *dealMakingError {
+	if err := validatePieceData(deal.InboundFilePath, deal.ClientDealProposal.Proposal.PieceSize); err != nil {
+		retry := types.DealRetryFatal
+		if deal.IsOffline {
+			// Allow manual retry so the provider can supply the correct file
+			retry = types.DealRetryManual
+		}
+		return &dealMakingError{
+			retry: retry,
+			error: fmt.Errorf("invalid deal data: %w", err),
+		}
+	}
+	return nil
+}
+
 // Verify that the commp provided in the deal proposal matches commp calculated
 // over the downloaded file
 func (p *Provider) verifyCommP(deal *types.ProviderDealState) *dealMakingError {
 	p.dealLogger.Infow(deal.DealUuid, "checking commP")
+
+	// Make sure the file can be handed to the sealing subsystem before the deal
+	// is published. After publication the provider's collateral is locked, and
+	// a file that only fails in addPiece would burn that collateral.
+	if derr := p.validatePieceDataForDeal(deal); derr != nil {
+		return derr
+	}
+
 	pieceCid, err := p.generatePieceCommitment(deal.InboundFilePath, deal.ClientDealProposal.Proposal.PieceSize)
 	if err != nil {
 		err.error = fmt.Errorf("failed to generate CommP: %w", err.error)
