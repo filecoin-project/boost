@@ -77,7 +77,7 @@ jobs:
         shell: bash
 
   test:
-    runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.test-suite.name }}/env=production/cpu=16/ram=32/family=c6a+c7a/image=ubuntu24-full-x64/volume=128gb:gp3
+    runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.test-suite.name }}/env=production/cpu=8/ram=16/family=c6a+c7a/image=ubuntu24-full-x64/volume=64gb:gp3
     needs: [ci-lint]
     strategy:
       fail-fast: false  # Continue running even if one test fails
