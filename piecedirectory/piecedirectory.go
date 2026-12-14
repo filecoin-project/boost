@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +57,12 @@ const (
 	PodsiMaxConcurrency = 32
 	PodsiMinConcurrency = 4
 )
+
+// ErrInvalidPieceData is returned when a piece cannot be indexed because its
+// data segment index is malformed, eg it contains duplicate, overlapping or
+// out-of-bounds descriptors. Indexing the same piece again will always fail,
+// so callers should not automatically retry.
+var ErrInvalidPieceData = errors.New("invalid piece data")
 
 type settings struct {
 	addIndexConcurrency int
@@ -328,6 +336,12 @@ func (ps *PieceDirectory) addIndexForPiece(ctx context.Context, pieceCid cid.Cid
 	log.Debugw("add index: read index", "pieceCid", pieceCid)
 	recs, err := parsePieceWithDataSegmentIndex(pieceCid, int64(dealInfo.PieceLength.Unpadded()), reader)
 	if err != nil {
+		if errors.Is(err, ErrInvalidPieceData) {
+			// The piece contains a structurally invalid data segment index
+			// (eg duplicate, overlapping or out-of-bounds descriptors). This is
+			// deterministic, hostile input, so do not fall back to CAR parsing.
+			return fmt.Errorf("indexing piece %s: %w", pieceCid, err)
+		}
 		log.Infow("add index: data segment check failed. falling back to car", "pieceCid", pieceCid, "err", err)
 		// Iterate over all the blocks in the piece to extract the index records
 		if _, err := reader.Seek(0, io.SeekStart); err != nil {
@@ -429,6 +443,9 @@ func parsePieceWithDataSegmentIndex(pieceCid cid.Cid, unpaddedSize int64, r type
 
 	ps := abi.UnpaddedPieceSize(unpaddedSize).Padded()
 	dsis := datasegment.DataSegmentIndexStartOffset(ps)
+	if unpaddedSize <= 0 || dsis >= uint64(unpaddedSize) {
+		return nil, fmt.Errorf("piece size %d is too small to contain a data segment index", unpaddedSize)
+	}
 
 	// We seek to end of reader to avoid EOF encountered when parsing the segments
 	// This should be fixed on Miner side permanently before removing this chunk of code
@@ -486,7 +503,7 @@ func parsePieceWithDataSegmentIndex(pieceCid cid.Cid, unpaddedSize int64, r type
 				end = len(indexData.Entries)
 			}
 
-			res, err := validateEntries(indexData.Entries[start:end])
+			res, err := validateEntries(indexData.Entries[start:end], dsis)
 			if err != nil {
 				return err
 			}
@@ -499,12 +516,19 @@ func parsePieceWithDataSegmentIndex(pieceCid cid.Cid, unpaddedSize int64, r type
 
 	if err := eg.Wait(); err != nil {
 		log.Debugw("Failed to calculate valid entries", "error", err)
-		return nil, fmt.Errorf("could not calculate valid entries: %w", err)
+		return nil, fmt.Errorf("%w: could not calculate valid entries: %w", ErrInvalidPieceData, err)
 	}
 
 	validSegments := make([]datasegment.SegmentDesc, 0, len(indexData.Entries))
 	for _, res := range results {
 		validSegments = append(validSegments, res...)
+	}
+
+	// Reject duplicate or overlapping segments across the whole index: they
+	// would cause the same bytes to be parsed and indexed once per descriptor.
+	if err := checkNoOverlap(validSegments); err != nil {
+		log.Debugw("Failed to validate data segment index", "error", err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPieceData, err)
 	}
 
 	if len(validSegments) == 0 {
@@ -515,6 +539,10 @@ func parsePieceWithDataSegmentIndex(pieceCid cid.Cid, unpaddedSize int64, r type
 	log.Debugw("podsi: validated data segment index", "validSegments", len(validSegments), "time", time.Since(start).String())
 	start = time.Now()
 	readsCnt = 0
+
+	// Reuse a single buffer across all segments so that PodsiBuffesrSize bytes
+	// are not allocated per segment descriptor.
+	br := bufio.NewReaderSize(bytes.NewReader(nil), PodsiBuffesrSize)
 
 	recs := make([]model.Record, 0)
 	for _, s := range validSegments {
@@ -528,7 +556,8 @@ func parsePieceWithDataSegmentIndex(pieceCid cid.Cid, unpaddedSize int64, r type
 			cnt:    &readsCnt,
 		}
 
-		subRecs, err := parseRecordsFromCar(bufio.NewReaderSize(cr, PodsiBuffesrSize))
+		br.Reset(cr)
+		subRecs, err := parseRecordsFromCar(br)
 		if err != nil {
 			log.Debugw("Failed to parse data segment", "error", err)
 			return nil, fmt.Errorf("could not parse data segment #%d at offset %d: %w", len(recs), segOffset, err)
@@ -559,20 +588,53 @@ func parseDataSegmentIndex(pieceCid cid.Cid, unpaddedReader io.Reader, panicked 
 	return datasegment.ParseDataSegmentIndex(unpaddedReader)
 }
 
-func validateEntries(entries []datasegment.SegmentDesc) ([]datasegment.SegmentDesc, error) {
+// validateEntries filters out entries that fail the descriptor checksum and
+// alignment checks, and checks that the remaining entries point at non-empty
+// ranges inside the piece data area (ie before unpaddedDataEnd, where the data
+// segment index starts). Cross-entry overlap is checked by checkNoOverlap.
+func validateEntries(entries []datasegment.SegmentDesc, unpaddedDataEnd uint64) ([]datasegment.SegmentDesc, error) {
 	res := make([]datasegment.SegmentDesc, 0, len(entries))
 	for i, e := range entries {
-
 		if err := e.Validate(); err != nil {
 			if errors.Is(err, datasegment.ErrValidation) {
 				continue
-			} else {
-				return nil, xerrors.Errorf("got unknown error for entry %d: %w", i, err)
 			}
+			return nil, xerrors.Errorf("got unknown error for entry %d: %w", i, err)
+		}
+		if e.Size == 0 {
+			return nil, xerrors.Errorf("entry %d has zero size at offset %d", i, e.Offset)
+		}
+		if e.Size > math.MaxUint64-e.Offset {
+			return nil, xerrors.Errorf("entry %d range overflows: offset %d size %d", i, e.Offset, e.Size)
+		}
+		start := e.UnpaddedOffest()
+		length := e.UnpaddedLength()
+		if length == 0 {
+			return nil, xerrors.Errorf("entry %d has empty unpadded range at offset %d", i, e.Offset)
+		}
+		if start > unpaddedDataEnd || length > unpaddedDataEnd-start {
+			return nil, xerrors.Errorf("entry %d range [%d, %d) is outside the piece data area [0, %d)", i, start, start+length, unpaddedDataEnd)
 		}
 		res = append(res, e)
 	}
 	return res, nil
+}
+
+// checkNoOverlap rejects descriptors whose ranges overlap (including exact
+// duplicates). Without this check a piece can make Boost parse the same bytes
+// once per descriptor, amplifying memory and CPU use by the number of entries.
+func checkNoOverlap(entries []datasegment.SegmentDesc) error {
+	sorted := make([]datasegment.SegmentDesc, len(entries))
+	copy(sorted, entries)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Offset < sorted[j].Offset })
+	for i := 1; i < len(sorted); i++ {
+		prev := sorted[i-1]
+		prevEnd := prev.Offset + prev.Size
+		if sorted[i].Offset < prevEnd {
+			return xerrors.Errorf("entries overlap: [%d, %d) and [%d, %d)", prev.Offset, prevEnd, sorted[i].Offset, sorted[i].Offset+sorted[i].Size)
+		}
+	}
+	return nil
 }
 
 // BuildIndexForPiece builds indexes for a given piece CID. The piece must contain a valid deal
