@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +14,7 @@ import (
 	"github.com/filecoin-project/boost/storagemanager"
 	"github.com/filecoin-project/boost/storagemarket/types"
 	"github.com/filecoin-project/boost/storagemarket/types/dealcheckpoints"
+	"github.com/filecoin-project/boost/transport/httptransport"
 )
 
 type acceptDealReq struct {
@@ -146,7 +146,7 @@ func (p *Provider) processOnlineDealProposal(deal *types.ProviderDealState) *acc
 		}
 
 		if deal.InboundFilePath != "" {
-			_ = os.Remove(deal.InboundFilePath)
+			httptransport.RemoveTransferFiles(deal.InboundFilePath)
 		}
 	}
 

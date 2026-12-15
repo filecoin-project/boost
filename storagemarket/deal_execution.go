@@ -21,6 +21,7 @@ import (
 	"github.com/filecoin-project/boost/storagemarket/types"
 	"github.com/filecoin-project/boost/storagemarket/types/dealcheckpoints"
 	"github.com/filecoin-project/boost/transport"
+	"github.com/filecoin-project/boost/transport/httptransport"
 	transporttypes "github.com/filecoin-project/boost/transport/types"
 
 	lapi "github.com/filecoin-project/lotus/api"
@@ -791,9 +792,9 @@ func (p *Provider) cleanupDeal(deal *types.ProviderDealState) {
 	p.dealLogger.Infow(deal.DealUuid, "cleaning up deal")
 	defer p.dealLogger.Infow(deal.DealUuid, "finished cleaning up deal")
 
-	// remove the temp file created for inbound deal data if it is not an offline deal
+	// remove the temp files created for inbound deal data if it is not an offline deal
 	if !deal.IsOffline {
-		_ = os.Remove(deal.InboundFilePath)
+		httptransport.RemoveTransferFiles(deal.InboundFilePath)
 	}
 
 	if deal.Checkpoint == dealcheckpoints.Complete {
