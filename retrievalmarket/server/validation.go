@@ -118,6 +118,13 @@ func (rv *requestValidator) acceptDeal(receiver peer.ID, proposal *legacyretriev
 		return errors.New("incorrect selector for this proposal")
 	}
 
+	// The byte comparison only proves the client committed to the selector it
+	// sent; it does not bound traversal cost. Reject selectors whose recursive
+	// expansion can generate unbounded or excessive selector state.
+	if err := validateSelectorComplexity(selector); err != nil {
+		return err
+	}
+
 	// Check if the piece is unsealed
 	_, isUnsealed, err := rv.getPiece(proposal.PayloadCID, proposal.PieceCID)
 	if err != nil {
