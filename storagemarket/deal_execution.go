@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	carv2 "github.com/ipld/go-car/v2"
 	"github.com/libp2p/go-libp2p/core/event"
 
 	"github.com/filecoin-project/go-padreader"
@@ -191,6 +190,17 @@ func (p *Provider) execDealUptoAddPiece(ctx context.Context, deal *types.Provide
 
 	// Publish
 	if deal.Checkpoint <= dealcheckpoints.Published {
+		// Validate the piece data immediately before publishing. Besides
+		// rejecting malformed data as early as possible in verifyCommP, this
+		// also covers deals that resumed at the Transferred checkpoint (where
+		// verifyCommP is not re-run) and makes the check independent of how the
+		// deal reached this point.
+		if deal.Checkpoint < dealcheckpoints.Published {
+			if err := p.validatePieceDataForDeal(deal); err != nil {
+				return err
+			}
+		}
+
 		if err := p.publishDeal(ctx, pub, deal); err != nil {
 			return err
 		}
@@ -533,6 +543,13 @@ func (p *Provider) addPiece(ctx context.Context, pub event.Emitter, deal *types.
 
 	p.dealLogger.Infow(deal.DealUuid, "add piece called")
 
+	// Defense in depth: deals resumed at the Published / PublishConfirmed
+	// checkpoint skip the pre-publish validation, so validate the file here as
+	// well before handing it to the sealing subsystem.
+	if derr := p.validatePieceDataForDeal(deal); derr != nil {
+		return derr
+	}
+
 	proposal := deal.ClientDealProposal.Proposal
 	paddedReader, err := openReader(deal.InboundFilePath, proposal.PieceSize.Unpadded())
 	if err != nil {
@@ -570,18 +587,13 @@ func (p *Provider) addPiece(ctx context.Context, pub event.Emitter, deal *types.
 }
 
 func openReader(filePath string, pieceSize abi.UnpaddedPieceSize) (io.ReadCloser, error) {
-	st, err := os.Stat(filePath)
+	// Validate with the same checks as the pre-publish gate so that a file
+	// accepted before publishing is guaranteed to be accepted here.
+	st, err := checkPieceData(filePath, pieceSize.Padded())
 	if err != nil {
-		return nil, fmt.Errorf("failed to stat %s: %w", filePath, err)
+		return nil, err
 	}
 	size := uint64(st.Size())
-
-	// Open a reader against the CAR file with the deal data
-	v2r, err := carv2.OpenReader(filePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open CAR reader over %s: %w", filePath, err)
-	}
-	_ = v2r.Close()
 
 	r, err := os.Open(filePath)
 	if err != nil {
