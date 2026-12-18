@@ -1082,8 +1082,17 @@ func (ddp *DirectDealsProvider) indexAndAnnounce(ctx context.Context, entry *typ
 		CarLength:    uint64(entry.InboundFileSize),
 		IsDirectDeal: true,
 	}); err != nil {
+		// If the piece data itself is invalid (eg it contains a malformed data
+		// segment index), retrying the deal will always fail in the same way.
+		// Require a manual retry so that the provider does not get stuck in an
+		// automatic restart / retry loop.
+		retry := types.DealRetryAuto
+		if errors.Is(err, piecedirectory.ErrInvalidPieceData) {
+			retry = types.DealRetryManual
+			ddp.dealLogger.Warnw(entry.ID, "piece data is invalid; deal will not be retried automatically", "err", err)
+		}
 		return &dealMakingError{
-			retry: types.DealRetryAuto,
+			retry: retry,
 			error: fmt.Errorf("failed to add deal to piece metadata store: %w", err),
 		}
 	}
