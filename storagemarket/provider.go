@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"time"
 
@@ -36,6 +35,7 @@ import (
 	"github.com/filecoin-project/boost/storagemarket/types/dealcheckpoints"
 	"github.com/filecoin-project/boost/storagemarket/types/legacytypes"
 	"github.com/filecoin-project/boost/transport"
+	"github.com/filecoin-project/boost/transport/httptransport"
 
 	"github.com/filecoin-project/lotus/api/v1api"
 	sealing "github.com/filecoin-project/lotus/storage/pipeline"
@@ -522,9 +522,9 @@ func (p *Provider) Start() error {
 }
 
 func (p *Provider) cleanupDealOnRestart(deal *types.ProviderDealState) {
-	// remove the temp file created for inbound deal data if it is not an offline deal
+	// remove the temp files created for inbound deal data if it is not an offline deal
 	if !deal.IsOffline {
-		_ = os.Remove(deal.InboundFilePath)
+		httptransport.RemoveTransferFiles(deal.InboundFilePath)
 	}
 
 	// untag storage space

@@ -936,3 +936,41 @@ func randSeq(n int) string {
 	}
 	return string(b)
 }
+
+func TestRemoveTransferFiles(t *testing.T) {
+	dir := t.TempDir()
+	outputFile := filepath.Join(dir, "deal.download")
+
+	// Simulate a failed chunked transfer that left chunk 0, chunks 1..4 and
+	// the control file on disk.
+	files := []string{
+		outputFile,
+		outputFile + "-1",
+		outputFile + "-2",
+		outputFile + "-3",
+		outputFile + "-4",
+		outputFile + "-control",
+	}
+	for _, f := range files {
+		require.NoError(t, os.WriteFile(f, []byte("data"), 0644))
+	}
+
+	// Files that don't belong to the transfer must be left untouched.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "other.download"), []byte("data"), 0644))
+	require.NoError(t, os.WriteFile(outputFile+"-notachunk", []byte("data"), 0644))
+
+	RemoveTransferFiles(outputFile)
+
+	for _, f := range files {
+		_, err := os.Stat(f)
+		require.ErrorIs(t, err, os.ErrNotExist, "expected %s to be removed", f)
+	}
+	_, err := os.Stat(filepath.Join(dir, "other.download"))
+	require.NoError(t, err)
+	_, err = os.Stat(outputFile + "-notachunk")
+	require.NoError(t, err)
+}
+
+func TestRemoveTransferFilesNoOpOnEmpty(t *testing.T) {
+	RemoveTransferFiles("")
+}

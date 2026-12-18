@@ -303,7 +303,7 @@ func (t *transfer) execute(ctx context.Context) error {
 	if err != nil {
 		return &httpError{error: fmt.Errorf("failed to get stats of the output file %s: %w", t.dealInfo.OutputFile, err)}
 	}
-	controlFile := t.dealInfo.OutputFile + "-control"
+	controlFile := controlFilePath(t.dealInfo.OutputFile)
 	controlStats, err := os.Stat(controlFile)
 
 	// Check if the control file exists and create it if it doesn't. Control file captures the number of chunks that the transfer has been started with.
@@ -405,12 +405,7 @@ func (t *transfer) execute(ctx context.Context) error {
 			rangeEnd = rangeStart + chunkSize
 		}
 		// write first chunk directly to the output file
-		var chunkFile string
-		if i == 0 {
-			chunkFile = t.dealInfo.OutputFile
-		} else {
-			chunkFile = t.dealInfo.OutputFile + "-" + fmt.Sprint(i)
-		}
+		chunkFile := chunkFilePath(t.dealInfo.OutputFile, i)
 		d := downloader{
 			ctx:        ctx,
 			transfer:   t,
@@ -483,7 +478,7 @@ func (t *transfer) execute(ctx context.Context) error {
 			// delete control file once all chunks have been merged in successfully
 			err = os.Remove(controlFile)
 			if err != nil {
-				t.dl.Infow(duuid, "error deleteing control file %s: %w", controlFile, err)
+				t.dl.Warnw(duuid, "error deleting control file", "file", controlFile, "err", err)
 			}
 			// if there's no error, transfer was successful
 			break
